@@ -17,6 +17,7 @@
 package com.android.internal.net;
 
 import com.android.internal.net.IOemNetdUnsolicitedEventListener;
+import com.android.internal.net.TetherClientStatsParcel;
 
 /** {@hide} */
 interface IOemNetd {
@@ -31,4 +32,6 @@ interface IOemNetd {
     * @param listener oem unsolicited event listener to register
     */
     void registerOemUnsolicitedEventListener(IOemNetdUnsolicitedEventListener listener);
+    /** Snapshot cumulative software counters and reconcile the desired client rules. */
+    TetherClientStatsParcel[] tetherClientStatsUpdate(in TetherClientStatsParcel[] clients);
 }
