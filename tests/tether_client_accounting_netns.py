@@ -106,6 +106,11 @@ def main():
             measured = counters(tool, 'tetherc_1_' + ('t' if tx else 'r'))
             assert measured == [count, count * len(packet)], (ipv6, tx, measured, len(packet))
             print(('IPv6' if ipv6 else 'IPv4'), ('tx' if tx else 'rx'), measured, 'PASS')
+        interface_rows = run(tool, '-nvx', '-L', 'tetherctrl_counters').splitlines()[3:]
+        interface_totals = [list(map(int, row.split()[:2])) for row in interface_rows
+                            if row.strip()]
+        assert interface_totals == [[7, 7 * len(packet)], [11, 11 * len(packet)]], interface_totals
+        print('Interface totals preserved without duplicate client counting: PASS')
         before = counters(tool, 'tetherc_1_t')
         # Packets rejected by the original forwarding policy must not enter accounting.
         packet = udp(client, server, ipv6, b'policy-rejected-packet', dport=9)
