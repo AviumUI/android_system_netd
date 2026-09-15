@@ -35,6 +35,7 @@ namespace net {
 
 ::android::binder::Status OemNetdListener::tetherClientStatsUpdate(
         const std::vector<TetherClientStatsParcel>& clients,
+        const std::vector<int64_t>& acknowledgedRetiredGenerations,
         std::vector<TetherClientStatsParcel>* result) {
     using namespace ::android::net;
     auto permission = ::checkAnyPermission({PERM_NETWORK_STACK, PERM_MAINLINE_NETWORK_STACK});
@@ -47,7 +48,8 @@ namespace net {
     }
     std::vector<TetherController::ClientStats> response;
     std::lock_guard guard(gCtls->tetherCtrl.lock);
-    const int error = gCtls->tetherCtrl.updateClientStats(request, &response);
+    const int error = gCtls->tetherCtrl.updateClientStats(request, &response,
+                                                       acknowledgedRetiredGenerations);
     if (!error) {
         result->reserve(response.size());
         for (const auto& client : response) {
@@ -60,6 +62,8 @@ namespace net {
             parcel.rxPackets = client.rxPackets;
             parcel.txBytes = client.txBytes;
             parcel.txPackets = client.txPackets;
+            parcel.generation = client.generation;
+            parcel.retired = client.retired;
             result->push_back(std::move(parcel));
         }
     }
