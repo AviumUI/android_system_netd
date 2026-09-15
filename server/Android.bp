@@ -15,11 +15,30 @@ aidl_interface {
     // These interfaces must never be versioned or OEMs will not be able to change them.
     name: "oemnetd_aidl_interface",
     unstable: true,
+    backend: {
+        cpp: {},
+        java: {
+            enabled: true,
+            apex_available: ["//apex_available:platform", "com.android.tethering"],
+            sdk_version: "module_current",
+            min_sdk_version: "30",
+        },
+    },
     local_include_dir: "binder",
     srcs: [
         "binder/com/android/internal/net/IOemNetd.aidl",
+        "binder/com/android/internal/net/TetherClientStatsParcel.aidl",
         "binder/com/android/internal/net/IOemNetdUnsolicitedEventListener.aidl",
     ],
+}
+
+java_library {
+    name: "oemnetd_aidl_tethering",
+    static_libs: ["oemnetd_aidl_interface-java"],
+    apex_available: ["com.android.tethering"],
+    sdk_version: "module_current",
+    min_sdk_version: "30",
+    visibility: ["//packages/modules/Connectivity/Tethering:__subpackages__"],
 }
 
 // These are used in netd_integration_test
@@ -82,6 +101,7 @@ cc_library_static {
         "libip_checksum",
         "libtcutils",
         "android.net.platform.flags-aconfig-cc",
+        "oemnetd_aidl_interface-cpp",
     ],
     aidl: {
         export_aidl_headers: true,
