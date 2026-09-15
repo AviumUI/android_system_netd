@@ -33,5 +33,6 @@ interface IOemNetd {
     */
     void registerOemUnsolicitedEventListener(IOemNetdUnsolicitedEventListener listener);
     /** Snapshot cumulative software counters and reconcile the desired client rules. */
-    TetherClientStatsParcel[] tetherClientStatsUpdate(in TetherClientStatsParcel[] clients);
+    TetherClientStatsParcel[] tetherClientStatsUpdate(in TetherClientStatsParcel[] clients,
+            in long[] acknowledgedRetiredGenerations);
 }

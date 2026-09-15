@@ -57,20 +57,15 @@ class TetherController {
         android::String16 address;
         int tag = 0;
         int64_t rxBytes = 0, rxPackets = 0, txBytes = 0, txPackets = 0;
+        int64_t generation = 0;
+        bool retired = false;
     };
   private:
-    struct ClientCounter {
-        ClientStats client;
-        int id;
-        int family;
-        int64_t rxBytes = 0, rxPackets = 0, txBytes = 0, txPackets = 0;
-    };
-    std::map<std::string, ClientCounter> mClientCounters;
-    std::map<std::pair<std::string, int>, ClientStats> mClientTotals;
     int mNextClientCounterId = 1;
-    bool mClientChainsReady = false;
+    std::set<int> mClientChainFamilies;
     std::map<int, ClientStats> mClientRules;
-    std::map<int, ClientStats> mClientBaselines;
+    std::map<int, ClientStats> mDetachedClientRules;
+    std::map<int64_t, ClientStats> mRetiredClientStats;
 
     bool mIsTetheringStarted = false;
 
@@ -98,7 +93,8 @@ class TetherController {
 
   public:
     int updateClientStats(const std::vector<ClientStats>& clients,
-                          std::vector<ClientStats>* result);
+                          std::vector<ClientStats>* result,
+                          const std::vector<int64_t>& acknowledgedRetiredGenerations = {});
     TetherController();
     ~TetherController() = default;
 

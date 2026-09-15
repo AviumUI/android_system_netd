@@ -40,6 +40,7 @@ class OemNetdListener : public BnOemNetd {
 
     ::android::binder::Status tetherClientStatsUpdate(
             const std::vector<TetherClientStatsParcel>& clients,
+            const std::vector<int64_t>& acknowledgedRetiredGenerations,
             std::vector<TetherClientStatsParcel>* result) override;
 
     ::android::binder::Status isAlive(bool* alive) override;

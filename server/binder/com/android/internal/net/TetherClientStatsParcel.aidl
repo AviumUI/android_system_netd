@@ -10,4 +10,8 @@ parcelable TetherClientStatsParcel {
     long rxPackets;
     long txBytes;
     long txPackets;
+    // Identifies this counter lifetime; changes on rule recreation or netd restart.
+    long generation;
+    // Final frozen snapshot; retain until the consumer explicitly acknowledges this generation.
+    boolean retired;
 }
