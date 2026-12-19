@@ -18,8 +18,10 @@
 #define _TETHER_CONTROLLER_H
 
 #include <list>
+#include <map>
 #include <set>
 #include <string>
+#include <utils/String16.h>
 
 #include <netdutils/DumpWriter.h>
 #include <netdutils/StatusOr.h>
@@ -48,6 +50,23 @@ class TetherController {
     // some point since the controller was initialized.
     std::multimap<std::string, ForwardingDownstream> mFwdIfaces;
 
+  public:
+    struct ClientStats {
+        android::String16 upstream;
+        android::String16 downstream;
+        android::String16 address;
+        int tag = 0;
+        int64_t rxBytes = 0, rxPackets = 0, txBytes = 0, txPackets = 0;
+        int64_t generation = 0;
+        bool retired = false;
+    };
+  private:
+    int mNextClientCounterId = 1;
+    std::set<int> mClientChainFamilies;
+    std::map<int, ClientStats> mClientRules;
+    std::map<int, ClientStats> mDetachedClientRules;
+    std::map<int64_t, ClientStats> mRetiredClientStats;
+
     bool mIsTetheringStarted = false;
 
     // NetId to use for forwarded DNS queries. This may not be the default
@@ -73,6 +92,9 @@ class TetherController {
     } mDnsmasqState{};
 
   public:
+    int updateClientStats(const std::vector<ClientStats>& clients,
+                          std::vector<ClientStats>* result,
+                          const std::vector<int64_t>& acknowledgedRetiredGenerations = {});
     TetherController();
     ~TetherController() = default;
 

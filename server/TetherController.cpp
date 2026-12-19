@@ -34,12 +34,16 @@
 #include <regex>
 #include <string>
 #include <vector>
+#include <sstream>
+#include <chrono>
 
 #define LOG_TAG "TetherController"
 #include <android-base/scopeguard.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <android-base/unique_fd.h>
+#include <android-base/parseint.h>
+#include <utils/String8.h>
 #include <cutils/properties.h>
 #include <log/log.h>
 #include <net/if.h>
@@ -164,6 +168,177 @@ TetherController::TetherController() {
         setIpFwdEnabled();
     }
     gLog.info("leave TetherController ctor");
+}
+
+int TetherController::updateClientStats(
+        const std::vector<ClientStats>& clients, std::vector<ClientStats>* result,
+        const std::vector<int64_t>& acknowledgedRetiredGenerations) {
+    if (result == nullptr) return -EINVAL;
+    result->clear();
+    // Validate the entire request before issuing commands. Addresses must be individual
+    // numeric hosts, never iptables expressions or prefixes supplied by a Binder caller.
+    std::map<std::string, int> seenAddresses;
+    std::vector<ClientStats> normalized;
+    for (const auto& client : clients) {
+        const std::string up = String8(client.upstream).c_str();
+        const std::string down = String8(client.downstream).c_str();
+        const std::string addr = String8(client.address).c_str();
+        in6_addr parsed;
+        const int family = addr.find(':') == std::string::npos ? AF_INET : AF_INET6;
+        char host[INET6_ADDRSTRLEN];
+        if (client.tag <= 0 || !isIfaceName(up.c_str()) || !isIfaceName(down.c_str()) ||
+            up == down || inet_pton(family, addr.c_str(), &parsed) != 1 ||
+            client.upstream.size() != up.size() || client.downstream.size() != down.size() ||
+            client.address.size() != addr.size()) {
+            return -EINVAL;
+        }
+        if (!inet_ntop(family, &parsed, host, sizeof(host))) return -EINVAL;
+        const std::string identity = up + "/" + down + "/" + host;
+        auto [it, inserted] = seenAddresses.emplace(identity, client.tag);
+        if (!inserted) {
+            if (it->second != client.tag) return -EINVAL;
+            continue;
+        }
+        ClientStats value = client;
+        value.address = String16(host);
+        normalized.push_back(value);
+    }
+    const auto familyOf = [](const ClientStats& client) {
+        return std::string(String8(client.address).c_str()).find(':') == std::string::npos
+                       ? AF_INET
+                       : AF_INET6;
+    };
+    for (int64_t generation : acknowledgedRetiredGenerations) {
+        mRetiredClientStats.erase(generation);
+    }
+    for (const int family : {AF_INET, AF_INET6}) {
+        const IptablesTarget target = family == AF_INET ? V4 : V6;
+        bool needed = mClientChainFamilies.count(family) != 0;
+        for (const auto& client : normalized) needed |= familyOf(client) == family;
+        if (!needed) continue;
+        auto nextRules = mClientRules;
+        auto nextDetached = mDetachedClientRules;
+        int nextId = mNextClientCounterId;
+        std::vector<std::string> commands = {"*filter"};
+        if (mClientChainFamilies.count(family) == 0) {
+            commands.push_back(StringPrintf(":%s -", "tetherctrl_clients"));
+            // Count only packets that reached the existing tethering accounting chain.
+            // A jump returns here so interface totals and forwarding verdicts are preserved.
+            commands.push_back(StringPrintf("-I %s 1 -j %s", LOCAL_TETHER_COUNTERS_CHAIN,
+                                            "tetherctrl_clients"));
+        }
+        std::set<int> wanted;
+        for (const auto& client : normalized) {
+            if (familyOf(client) != family) continue;
+            int id = 0;
+            for (const auto& [existingId, existing] : mClientRules) {
+                if (existing.upstream == client.upstream &&
+                    existing.downstream == client.downstream &&
+                    existing.address == client.address && existing.tag == client.tag) {
+                    id = existingId;
+                    break;
+                }
+            }
+            if (id != 0) {
+                wanted.insert(id);
+                continue;
+            }
+            if (nextId == INT_MAX) return -EOVERFLOW;
+            id = nextId++;
+            wanted.insert(id);
+            const std::string up = String8(client.upstream).c_str();
+            const std::string down = String8(client.downstream).c_str();
+            const std::string addr = String8(client.address).c_str();
+            const std::string rxChain = StringPrintf("tetherc_%d_r", id);
+            const std::string txChain = StringPrintf("tetherc_%d_t", id);
+            commands.push_back(StringPrintf(":%s -", rxChain.c_str()));
+            commands.push_back(StringPrintf(":%s -", txChain.c_str()));
+            commands.push_back(StringPrintf("-A tetherctrl_clients -j %s", rxChain.c_str()));
+            commands.push_back(StringPrintf("-A tetherctrl_clients -j %s", txChain.c_str()));
+            commands.push_back(StringPrintf("-A %s -i %s -o %s -s %s -j RETURN", txChain.c_str(),
+                                            down.c_str(), up.c_str(), addr.c_str()));
+            commands.push_back(StringPrintf("-A %s -i %s -o %s -d %s -j RETURN", rxChain.c_str(),
+                                            up.c_str(), down.c_str(), addr.c_str()));
+            ClientStats identity = client;
+            identity.rxBytes = identity.rxPackets = identity.txBytes = identity.txPackets = 0;
+            identity.generation = std::chrono::steady_clock::now().time_since_epoch().count();
+            nextRules.emplace(id, identity);
+        }
+        for (auto it = nextRules.begin(); it != nextRules.end();) {
+            if (familyOf(it->second) != family || wanted.count(it->first) != 0) {
+                ++it;
+                continue;
+            }
+            const std::string rxChain = StringPrintf("tetherc_%d_r", it->first);
+            const std::string txChain = StringPrintf("tetherc_%d_t", it->first);
+            commands.push_back(StringPrintf("-D tetherctrl_clients -j %s", rxChain.c_str()));
+            commands.push_back(StringPrintf("-D tetherctrl_clients -j %s", txChain.c_str()));
+            // Stop new packets reaching the counters, but preserve the final values until read.
+            nextDetached.emplace(it->first, it->second);
+            it = nextRules.erase(it);
+        }
+        commands.push_back("COMMIT\n");
+        if (iptablesRestoreFunction(target, Join(commands, '\n'), nullptr) != 0) return -EREMOTEIO;
+        mClientRules = std::move(nextRules);
+        mDetachedClientRules = std::move(nextDetached);
+        mNextClientCounterId = nextId;
+        mClientChainFamilies.insert(family);
+    }
+
+    std::map<int, ClientStats> totals;
+    auto readable = mClientRules;
+    readable.insert(mDetachedClientRules.begin(), mDetachedClientRules.end());
+    static const std::regex lineRe("^\\s*(\\d+)\\s+(\\d+)");
+    for (const auto& [tag, client] : readable) {
+        ClientStats total = client;
+        for (const bool tx : {false, true}) {
+            const std::string chain = StringPrintf("tetherc_%d_%c", tag, tx ? 't' : 'r');
+            std::string stats;
+            const std::string query = StringPrintf("*filter\n-nvx -L %s\nCOMMIT\n", chain.c_str());
+            if (iptablesRestoreFunction(familyOf(client) == AF_INET ? V4 : V6, query, &stats) != 0)
+                return -EREMOTEIO;
+            std::istringstream input(stats);
+            std::string line;
+            bool found = false;
+            while (std::getline(input, line)) {
+                std::smatch match;
+                if (!std::regex_search(line, match, lineRe)) continue;
+                int64_t packets = 0, bytes = 0;
+                if (found || !base::ParseInt(match[1].str(), &packets, int64_t{0}) ||
+                    !base::ParseInt(match[2].str(), &bytes, int64_t{0})) {
+                    return -EREMOTEIO;
+                }
+                found = true;
+                if (tx) {
+                    total.txPackets += packets;
+                    total.txBytes += bytes;
+                } else {
+                    total.rxPackets += packets;
+                    total.rxBytes += bytes;
+                }
+            }
+            if (!found) return -EREMOTEIO;
+        }
+        if (mDetachedClientRules.count(tag) != 0) {
+            const std::string cleanup = StringPrintf(
+                    "*filter\n-F tetherc_%d_r\n-X tetherc_%d_r\n"
+                    "-F tetherc_%d_t\n-X tetherc_%d_t\nCOMMIT\n",
+                    tag, tag, tag, tag);
+            if (iptablesRestoreFunction(familyOf(client) == AF_INET ? V4 : V6, cleanup, nullptr) !=
+                0)
+                return -EREMOTEIO;
+            total.retired = true;
+            mRetiredClientStats[total.generation] = total;
+            mDetachedClientRules.erase(tag);
+        } else {
+            totals[tag] = total;
+        }
+    }
+    // Reading must not consume counters: if a Binder reply is lost, a retry must still
+    // return the same traffic. The consumer commits its baseline after accounting it.
+    for (const auto& [tag, total] : totals) result->push_back(total);
+    for (const auto& [generation, total] : mRetiredClientStats) result->push_back(total);
+    return 0;
 }
 
 bool TetherController::setIpFwdEnabled() {
@@ -853,6 +1028,8 @@ int TetherController::addForwardChainStats(TetherStatsList& statsList,
         }
 
         if (line.empty()) continue;
+        // The client accounting jump has no verdict and is separate from interface totals.
+        if (line.find(" tetherctrl_clients ") != std::string::npos) continue;
 
         extraProcessingInfo = line;
         std::smatch matches;

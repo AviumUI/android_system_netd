@@ -38,6 +38,11 @@ class OemNetdListener : public BnOemNetd {
     ~OemNetdListener() = default;
     static ::android::sp<::android::IBinder> getListener();
 
+    ::android::binder::Status tetherClientStatsUpdate(
+            const std::vector<TetherClientStatsParcel>& clients,
+            const std::vector<int64_t>& acknowledgedRetiredGenerations,
+            std::vector<TetherClientStatsParcel>* result) override;
+
     ::android::binder::Status isAlive(bool* alive) override;
     ::android::binder::Status registerOemUnsolicitedEventListener(
             const ::android::sp<IOemNetdUnsolicitedEventListener>& listener) override;

@@ -17,6 +17,9 @@
 #define LOG_TAG "OemNetd"
 
 #include "OemNetdListener.h"
+#include "Controllers.h"
+#include "binder_utils/BinderUtil.h"
+#include "binder_utils/NetdPermissions.h"
 
 namespace com {
 namespace android {
@@ -28,6 +31,44 @@ namespace net {
     static ::android::sp<OemNetdListener> listener = ::android::sp<OemNetdListener>::make();
     static ::android::sp<::android::IBinder> sIBinder = ::android::IInterface::asBinder(listener);
     return sIBinder;
+}
+
+::android::binder::Status OemNetdListener::tetherClientStatsUpdate(
+        const std::vector<TetherClientStatsParcel>& clients,
+        const std::vector<int64_t>& acknowledgedRetiredGenerations,
+        std::vector<TetherClientStatsParcel>* result) {
+    using namespace ::android::net;
+    auto permission = ::checkAnyPermission({PERM_NETWORK_STACK, PERM_MAINLINE_NETWORK_STACK});
+    if (!permission.isOk()) return permission;
+    std::vector<TetherController::ClientStats> request;
+    request.reserve(clients.size());
+    for (const auto& client : clients) {
+        request.push_back({client.upstream, client.downstream, client.address, client.tag,
+                           client.rxBytes, client.rxPackets, client.txBytes, client.txPackets});
+    }
+    std::vector<TetherController::ClientStats> response;
+    std::lock_guard guard(gCtls->tetherCtrl.lock);
+    const int error = gCtls->tetherCtrl.updateClientStats(request, &response,
+                                                       acknowledgedRetiredGenerations);
+    if (!error) {
+        result->reserve(response.size());
+        for (const auto& client : response) {
+            TetherClientStatsParcel parcel;
+            parcel.upstream = client.upstream;
+            parcel.downstream = client.downstream;
+            parcel.address = client.address;
+            parcel.tag = client.tag;
+            parcel.rxBytes = client.rxBytes;
+            parcel.rxPackets = client.rxPackets;
+            parcel.txBytes = client.txBytes;
+            parcel.txPackets = client.txPackets;
+            parcel.generation = client.generation;
+            parcel.retired = client.retired;
+            result->push_back(std::move(parcel));
+        }
+    }
+    return error ? ::android::binder::Status::fromServiceSpecificError(-error)
+                 : ::android::binder::Status::ok();
 }
 
 ::android::binder::Status OemNetdListener::isAlive(bool* alive) {
