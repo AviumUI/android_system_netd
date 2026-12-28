@@ -17,6 +17,7 @@
 #ifndef _TETHER_CONTROLLER_H
 #define _TETHER_CONTROLLER_H
 
+#include <chrono>
 #include <list>
 #include <map>
 #include <set>
@@ -61,11 +62,15 @@ class TetherController {
         bool retired = false;
     };
   private:
+    static constexpr size_t kMaxRetiredClientStats = 256;
+    static constexpr std::chrono::minutes kMaxRetiredClientStatsAge{5};
     int mNextClientCounterId = 1;
+    int64_t mNextClientGeneration = 0;
     std::set<int> mClientChainFamilies;
     std::map<int, ClientStats> mClientRules;
     std::map<int, ClientStats> mDetachedClientRules;
     std::map<int64_t, ClientStats> mRetiredClientStats;
+    std::map<int64_t, std::chrono::steady_clock::time_point> mRetiredClientTimestamps;
 
     bool mIsTetheringStarted = false;
 

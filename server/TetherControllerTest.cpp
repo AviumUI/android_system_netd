@@ -273,21 +273,23 @@ TEST_F(TetherControllerTest, ClientCountersPreserveForwardingAndDirection) {
     client.rxBytes = 999999;
     std::vector<TetherController::ClientStats> result;
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput("Chain tetherc_123_r\n pkts bytes target\n 2 120 RETURN all\n");
-    addIptablesRestoreOutput("Chain tetherc_123_t\n pkts bytes target\n 3 240 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n pkts bytes target\n 2 120 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n pkts bytes target\n 3 240 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({client}, &result));
     ASSERT_EQ(1U, result.size());
     EXPECT_EQ(120, result[0].rxBytes);
     EXPECT_EQ(240, result[0].txBytes);
-    ASSERT_EQ(3U, sRestoreCmds.size());
+    ASSERT_EQ(2U, sRestoreCmds.size());
     EXPECT_NE(std::string::npos, sRestoreCmds[0].second.find(
             "-I tetherctrl_counters 1 -j tetherctrl_clients"));
     EXPECT_EQ(std::string::npos, sRestoreCmds[0].second.find(" -g "));
     EXPECT_EQ(std::string::npos, sRestoreCmds[0].second.find("tetherctrl_FORWARD"));
 
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 2 120 RETURN all\n");
-    addIptablesRestoreOutput(" 3 240 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 2 120 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 3 240 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({client}, &result));
     ASSERT_EQ(1U, result.size());
     EXPECT_EQ(120, result[0].rxBytes);
@@ -304,7 +306,9 @@ TEST_F(TetherControllerTest, ClientCountersFailedInstallCanBeRetried) {
     ASSERT_EQ(1U, sRestoreCmds.size());
     const auto failedCommand = sRestoreCmds[0];
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 0 0 RETURN all\n", " 0 0 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 0 0 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 0 0 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({client}, &result));
     EXPECT_EQ(failedCommand, sRestoreCmds[1]);
 }
@@ -324,22 +328,26 @@ TEST_F(TetherControllerTest, ClientCountersOneTagSupportsIpv4AndIpv6) {
     ipv6.address = String16("2001:db8::2");
     std::vector<TetherController::ClientStats> result;
     addIptablesRestoreOutput("", "");
-    addIptablesRestoreOutput(" 1 100 RETURN all\n", " 2 200 RETURN all\n");
-    addIptablesRestoreOutput(" 3 300 RETURN all\n", " 4 400 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 1 100 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 2 200 RETURN all\n",
+            "Chain tetherc_2_r (1 references)\n 3 300 RETURN all\n"
+            "Chain tetherc_2_t (1 references)\n 4 400 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({ipv4, ipv6}, &result));
     ASSERT_EQ(2U, result.size());
     EXPECT_EQ(123, result[0].tag);
     EXPECT_EQ(123, result[1].tag);
     EXPECT_NE(result[0].address, result[1].address);
+    EXPECT_LT(result[0].generation, result[1].generation);
     EXPECT_EQ(100, result[0].rxBytes);
     EXPECT_EQ(200, result[0].txBytes);
     EXPECT_EQ(300, result[1].rxBytes);
     EXPECT_EQ(400, result[1].txBytes);
-    ASSERT_EQ(6U, sRestoreCmds.size());
+    ASSERT_EQ(4U, sRestoreCmds.size());
     EXPECT_EQ(V4, sRestoreCmds[0].first);
     EXPECT_EQ(V6, sRestoreCmds[1].first);
     EXPECT_EQ(V4, sRestoreCmds[2].first);
-    EXPECT_EQ(V6, sRestoreCmds[4].first);
+    EXPECT_EQ(V6, sRestoreCmds[3].first);
 }
 
 TEST_F(TetherControllerTest, ClientCountersRejectConflictingAddressOwners) {
@@ -358,7 +366,9 @@ TEST_F(TetherControllerTest, ClientCountersRetainFinalSnapshotUntilAcknowledged)
                                        String16("192.0.2.2"), 123};
     std::vector<TetherController::ClientStats> result;
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 1 100 RETURN all\n", " 2 200 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 1 100 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 2 200 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({client}, &result));
     ASSERT_EQ(1U, result.size());
     const int64_t generation = result[0].generation;
@@ -367,7 +377,9 @@ TEST_F(TetherControllerTest, ClientCountersRetainFinalSnapshotUntilAcknowledged)
 
     // Traffic arriving after the previous poll must survive client removal.
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 3 300 RETURN all\n", " 4 400 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 3 300 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 4 400 RETURN all\n");
     addIptablesRestoreOutput("");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({}, &result));
     ASSERT_EQ(1U, result.size());
@@ -375,9 +387,9 @@ TEST_F(TetherControllerTest, ClientCountersRetainFinalSnapshotUntilAcknowledged)
     EXPECT_TRUE(result[0].retired);
     EXPECT_EQ(300, result[0].rxBytes);
     EXPECT_EQ(400, result[0].txBytes);
-    ASSERT_EQ(4U, sRestoreCmds.size());
+    ASSERT_EQ(3U, sRestoreCmds.size());
     EXPECT_EQ(std::string::npos, sRestoreCmds[0].second.find("-F tetherc_"));
-    EXPECT_NE(std::string::npos, sRestoreCmds[3].second.find("-F tetherc_"));
+    EXPECT_NE(std::string::npos, sRestoreCmds[2].second.find("-F tetherc_"));
 
     // A lost Binder reply is retried without resetting or consuming the final snapshot.
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({}, &result));
@@ -393,11 +405,15 @@ TEST_F(TetherControllerTest, ClientCountersMalformedReadDoesNotAdvanceBaseline) 
                                        String16("192.0.2.2"), 123};
     std::vector<TetherController::ClientStats> result;
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 2 120 RETURN all\n", "invalid snapshot\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 2 120 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\ninvalid snapshot\n");
     EXPECT_EQ(-EREMOTEIO, mTetherCtrl.updateClientStats({client}, &result));
     EXPECT_TRUE(result.empty());
     addIptablesRestoreOutput("");
-    addIptablesRestoreOutput(" 2 120 RETURN all\n", " 3 240 RETURN all\n");
+    addIptablesRestoreOutput(
+            "Chain tetherc_1_r (1 references)\n 2 120 RETURN all\n"
+            "Chain tetherc_1_t (1 references)\n 3 240 RETURN all\n");
     ASSERT_EQ(0, mTetherCtrl.updateClientStats({client}, &result));
     ASSERT_EQ(1U, result.size());
     EXPECT_EQ(120, result[0].rxBytes);
