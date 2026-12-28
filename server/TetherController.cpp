@@ -29,13 +29,15 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <regex>
-#include <string>
-#include <vector>
 #include <sstream>
-#include <chrono>
+#include <string>
+#include <utility>
+#include <vector>
 
 #define LOG_TAG "TetherController"
 #include <android-base/scopeguard.h>
@@ -162,6 +164,8 @@ int TetherController::DnsmasqState::sendAllState(int daemonFd) const {
 
 TetherController::TetherController() {
     gLog.info("enter TetherController ctor");
+    mNextClientGeneration = std::max<int64_t>(
+            1, std::chrono::steady_clock::now().time_since_epoch().count());
     if (inBpToolsMode()) {
         enableForwarding(BP_TOOLS_MODE);
     } else {
@@ -208,8 +212,18 @@ int TetherController::updateClientStats(
                        ? AF_INET
                        : AF_INET6;
     };
+    const auto now = std::chrono::steady_clock::now();
     for (int64_t generation : acknowledgedRetiredGenerations) {
         mRetiredClientStats.erase(generation);
+        mRetiredClientTimestamps.erase(generation);
+    }
+    for (auto it = mRetiredClientTimestamps.begin(); it != mRetiredClientTimestamps.end();) {
+        if (now - it->second > kMaxRetiredClientStatsAge) {
+            mRetiredClientStats.erase(it->first);
+            it = mRetiredClientTimestamps.erase(it);
+        } else {
+            ++it;
+        }
     }
     for (const int family : {AF_INET, AF_INET6}) {
         const IptablesTarget target = family == AF_INET ? V4 : V6;
@@ -219,6 +233,7 @@ int TetherController::updateClientStats(
         auto nextRules = mClientRules;
         auto nextDetached = mDetachedClientRules;
         int nextId = mNextClientCounterId;
+        int64_t nextGeneration = mNextClientGeneration;
         std::vector<std::string> commands = {"*filter"};
         if (mClientChainFamilies.count(family) == 0) {
             commands.push_back(StringPrintf(":%s -", "tetherctrl_clients"));
@@ -261,7 +276,7 @@ int TetherController::updateClientStats(
                                             up.c_str(), down.c_str(), addr.c_str()));
             ClientStats identity = client;
             identity.rxBytes = identity.rxPackets = identity.txBytes = identity.txPackets = 0;
-            identity.generation = std::chrono::steady_clock::now().time_since_epoch().count();
+            identity.generation = ++nextGeneration;
             nextRules.emplace(id, identity);
         }
         for (auto it = nextRules.begin(); it != nextRules.end();) {
@@ -282,56 +297,110 @@ int TetherController::updateClientStats(
         mClientRules = std::move(nextRules);
         mDetachedClientRules = std::move(nextDetached);
         mNextClientCounterId = nextId;
+        mNextClientGeneration = nextGeneration;
         mClientChainFamilies.insert(family);
     }
 
     std::map<int, ClientStats> totals;
     auto readable = mClientRules;
     readable.insert(mDetachedClientRules.begin(), mDetachedClientRules.end());
+    static const std::regex chainRe("^Chain\\s+tetherc_(\\d+)_([rt])\\b");
     static const std::regex lineRe("^\\s*(\\d+)\\s+(\\d+)");
-    for (const auto& [tag, client] : readable) {
-        ClientStats total = client;
-        for (const bool tx : {false, true}) {
-            const std::string chain = StringPrintf("tetherc_%d_%c", tag, tx ? 't' : 'r');
-            std::string stats;
-            const std::string query = StringPrintf("*filter\n-nvx -L %s\nCOMMIT\n", chain.c_str());
-            if (iptablesRestoreFunction(familyOf(client) == AF_INET ? V4 : V6, query, &stats) != 0)
-                return -EREMOTEIO;
-            std::istringstream input(stats);
-            std::string line;
-            bool found = false;
-            while (std::getline(input, line)) {
-                std::smatch match;
-                if (!std::regex_search(line, match, lineRe)) continue;
-                int64_t packets = 0, bytes = 0;
-                if (found || !base::ParseInt(match[1].str(), &packets, int64_t{0}) ||
-                    !base::ParseInt(match[2].str(), &bytes, int64_t{0})) {
+
+    // Batch all -nvx -L listings and detached chain cleanups into one iptables-restore call
+    // per IP family (V4 / V6) so stats polling stays well within the 100 ms provider budget.
+    for (const int family : {AF_INET, AF_INET6}) {
+        std::vector<int> familyIds;
+        for (const auto& [id, client] : readable) {
+            if (familyOf(client) == family) {
+                familyIds.push_back(id);
+            }
+        }
+        if (familyIds.empty()) continue;
+
+        const IptablesTarget target = family == AF_INET ? V4 : V6;
+        std::vector<std::string> queryCmds = {"*filter"};
+        for (int id : familyIds) {
+            queryCmds.push_back(StringPrintf("-nvx -L tetherc_%d_r", id));
+            queryCmds.push_back(StringPrintf("-nvx -L tetherc_%d_t", id));
+        }
+        queryCmds.push_back("COMMIT\n");
+
+        std::string stats;
+        if (iptablesRestoreFunction(target, Join(queryCmds, '\n'), &stats) != 0) {
+            return -EREMOTEIO;
+        }
+
+        std::map<std::pair<int, bool>, std::pair<int64_t, int64_t>> parsedCounters;
+        std::istringstream input(stats);
+        std::string line;
+        int currentId = -1;
+        bool currentTx = false;
+        while (std::getline(input, line)) {
+            std::smatch match;
+            if (std::regex_search(line, match, chainRe)) {
+                int id = 0;
+                if (!base::ParseInt(match[1].str(), &id, 1)) {
                     return -EREMOTEIO;
                 }
-                found = true;
-                if (tx) {
-                    total.txPackets += packets;
-                    total.txBytes += bytes;
-                } else {
-                    total.rxPackets += packets;
-                    total.rxBytes += bytes;
-                }
+                currentId = id;
+                currentTx = (match[2].str() == "t");
+                continue;
             }
-            if (!found) return -EREMOTEIO;
-        }
-        if (mDetachedClientRules.count(tag) != 0) {
-            const std::string cleanup = StringPrintf(
-                    "*filter\n-F tetherc_%d_r\n-X tetherc_%d_r\n"
-                    "-F tetherc_%d_t\n-X tetherc_%d_t\nCOMMIT\n",
-                    tag, tag, tag, tag);
-            if (iptablesRestoreFunction(familyOf(client) == AF_INET ? V4 : V6, cleanup, nullptr) !=
-                0)
+            if (!std::regex_search(line, match, lineRe)) continue;
+            if (currentId < 0) return -EREMOTEIO;
+            int64_t packets = 0, bytes = 0;
+            if (!base::ParseInt(match[1].str(), &packets, int64_t{0}) ||
+                !base::ParseInt(match[2].str(), &bytes, int64_t{0})) {
                 return -EREMOTEIO;
-            total.retired = true;
-            mRetiredClientStats[total.generation] = total;
-            mDetachedClientRules.erase(tag);
-        } else {
-            totals[tag] = total;
+            }
+            const auto key = std::make_pair(currentId, currentTx);
+            if (parsedCounters.count(key) != 0) return -EREMOTEIO;
+            parsedCounters.emplace(key, std::make_pair(packets, bytes));
+        }
+
+        std::vector<std::pair<int, ClientStats>> detachedToRetire;
+        std::vector<std::string> cleanupCmds = {"*filter"};
+        for (int id : familyIds) {
+            const auto rxIt = parsedCounters.find(std::make_pair(id, false));
+            const auto txIt = parsedCounters.find(std::make_pair(id, true));
+            if (rxIt == parsedCounters.end() || txIt == parsedCounters.end()) {
+                return -EREMOTEIO;
+            }
+            ClientStats total = readable.at(id);
+            total.rxPackets += rxIt->second.first;
+            total.rxBytes += rxIt->second.second;
+            total.txPackets += txIt->second.first;
+            total.txBytes += txIt->second.second;
+            if (mDetachedClientRules.count(id) != 0) {
+                cleanupCmds.push_back(StringPrintf("-F tetherc_%d_r", id));
+                cleanupCmds.push_back(StringPrintf("-X tetherc_%d_r", id));
+                cleanupCmds.push_back(StringPrintf("-F tetherc_%d_t", id));
+                cleanupCmds.push_back(StringPrintf("-X tetherc_%d_t", id));
+                total.retired = true;
+                detachedToRetire.emplace_back(id, std::move(total));
+            } else {
+                totals[id] = std::move(total);
+            }
+        }
+
+        if (!detachedToRetire.empty()) {
+            cleanupCmds.push_back("COMMIT\n");
+            if (iptablesRestoreFunction(target, Join(cleanupCmds, '\n'), nullptr) != 0) {
+                return -EREMOTEIO;
+            }
+            const auto retiredAt = std::chrono::steady_clock::now();
+            for (auto& [id, total] : detachedToRetire) {
+                const int64_t generation = total.generation;
+                mRetiredClientStats[generation] = std::move(total);
+                mRetiredClientTimestamps[generation] = retiredAt;
+                mDetachedClientRules.erase(id);
+            }
+            while (mRetiredClientStats.size() > kMaxRetiredClientStats) {
+                const int64_t oldestGen = mRetiredClientStats.begin()->first;
+                mRetiredClientStats.erase(mRetiredClientStats.begin());
+                mRetiredClientTimestamps.erase(oldestGen);
+            }
         }
     }
     // Reading must not consume counters: if a Binder reply is lost, a retry must still
